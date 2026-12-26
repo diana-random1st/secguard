@@ -90,6 +90,16 @@ fn git_commands_that_write_or_run_code_are_not_reads() {
         "git -C d* log",
         "git -C $D status",
         "git -C {a,evil} log",
+        // An option that takes the next word, whatever that is.
+        "git grep -e -- '-Otouch x' 'a*'",
+        "git grep -e -- -O 'a*'",
+        "git log -S -- '--output=x' 'a*'",
+        "git diff -G -- '--output=x' 'a*'",
+        "git tag --contains --list 'v*'",
+        // The environment runs a program or names a file.
+        "GIT_EXTERNAL_DIFF='touch x' git diff 'a*'",
+        "GIT_CONFIG_COUNT=1 git log 'a*'",
+        "env GIT_EXTERNAL_DIFF='touch x' git diff 'a*'",
         "git -C == evil* log",
         "git -C =~ evil* log",
         "git -C $(echo . -c core.fsmonitor=x) status",
@@ -106,6 +116,10 @@ fn git_commands_that_write_or_run_code_are_not_reads() {
         "git branch -D 'v*' --list",
         "git tag -d -l 'v*'",
         "git stash push 'a*'",
+        "git stash -- list 'a*'",
+        "git stash -- list '/fixture/policy dir/settings.toml'",
+        "git stash -p list '/fixture/policy dir/settings.toml'",
+        "git worktree -v list 'a*'",
         "git worktree add 'a*'",
         "git restore 'a*'",
         "git checkout -- 'a*'",
@@ -171,6 +185,7 @@ fn a_literal_edit_of_a_named_file_passes() {
     all_allowed(&[
         "sed -i 's/a*/b/' f.txt",
         "sed -i '' 's/a*/b/' f.txt",
+        "sed -i -e 's/a*/b/' src/f.txt",
         "sed -i.bak -E 's/(a|b)*$/../' /x/f.txt",
         "cp a 'b{1}.txt'",
         "echo x > 'out[1].txt'",
@@ -183,6 +198,11 @@ fn a_literal_edit_of_a_named_file_passes() {
         "sed -i 's/a*/b/' $F",
         "sed -i 's/a*/b/w /tmp/link' f.txt",
         "sed -i 'w /tmp/link*' f.txt",
+        // BSD sed: the first word is the suffix, the second the script.
+        "sed -i 's/a*/b/' 'w /tmp/link' f.txt",
+        "sed -i 's/a*/b/' w/tmp/link f.txt",
+        "sed -i 's/a*/b/' 1w/tmp/link f.txt",
+        "sed -i 's/a*/b/' -n 'w /tmp/link' f.txt",
         "sed --in-place='/x/*' 's/a*/b/' f.txt",
         "cd sub && sed -i 's/a*/b/' f.txt",
         "cp a *.txt",
@@ -202,8 +222,10 @@ fn a_block_that_keeps_no_state_passes() {
         "for i in 1 2; do for j in a b; do echo $i $j; done; done",
         "for f in $(ls d); do wc -c \"$f\"; done | sort",
         "if [ -f x ]; then echo yes; elif [[ -d y ]]; then echo dir; else echo no; fi",
-        "for i in 1 2; do curl -s https://x.test/$i && break; sleep 1; done",
+        "for i in 1 2; do curl -s https://x.test/ && break; sleep 1; done",
         "for p in dev prod; do AWS_PROFILE=$p aws sts get-caller-identity; done",
+        "for f in a b; do echo $f; done; git status",
+        "while read -r n; do [ -n \"$n\" ] && echo $n; done",
         "cat list | while read -r line; do echo \"$line\"; done",
         "for f in a b; do command -v $f; printf '%s' $f; done",
     ]);
@@ -314,6 +336,43 @@ fn a_block_that_carries_state_stays_blocked() {
 }
 
 #[test]
+fn a_loop_variable_reaches_only_programs_that_print() {
+    all_blocked(&[
+        "for a in destroy; do terraform $a -auto-approve; done",
+        "for a in destroy; do 'terraform' $a; done",
+        "for c in 'rm -rf /'; do timeout 5 $c; done",
+        "for c in 'rm -rf /x'; do sudo $c; done",
+        "for c in 'rm -rf /x'; do env $c; done",
+        "for a in -delete; do find / $a; done",
+        "for c in rm; do find /x -exec $c {} +; done",
+        "for a in delete; do kubectl $a ns prod; done",
+        "for c in 'DROP TABLE users'; do psql -c \"$c\"; done",
+        "for c in 'rm -rf /x'; do ssh h \"$c\"; done",
+        "for f in /x; do dd if=/dev/null of=$f; done",
+        "for f in /x; do dd if=/dev/null \"of=${f}\"; done",
+        "echo destroy | while read -r a; do terraform $a; done",
+        "read a; while true; do terraform $a; done",
+        // The value goes through another command or name.
+        "for a in destroy; do terraform $(echo $a); done",
+        "for a in destroy; do X=$(terraform $a) ls; done",
+        "for a in destroy; do echo x; done; terraform $a",
+        "for a in destroy; do echo x; done; b=$a; terraform $b",
+        "for a in destroy; do echo x; done; export B=$a",
+        "eval 'for a in destroy; do echo x; done'; terraform $a",
+        "for a in destroy; do for b in $a; do terraform $b; done; done",
+        // Arithmetic runs a substitution its operand holds.
+        "for a in 'x[$(touch y)]'; do [[ $a -eq 1 ]]; done",
+        "for a in 'x[$(touch y)]'; do [ $a -eq 1 ]; done",
+        "for a in 'x[$(touch y)]'; do test $a -eq 1; done",
+        "for a in 'x[$(touch y)]'; do printf %d $a; done",
+        "for i in 1; do [[ 'x[$(touch y)]' -eq 1 ]]; done",
+        // Another name for cd, and a redirect tree-sitter misreads.
+        "alias f=\"cd '/fixture/policy dir'\"\nfor i in 1 2; do touch settings.toml; f; done",
+        "for i in 1; do echo x >! '/fixture/policy dir/settings.toml'; done",
+    ]);
+}
+
+#[test]
 fn only_a_bare_syntax_check_of_a_shell_script_passes() {
     all_allowed(&[
         "bash -n run.sh",
@@ -325,6 +384,9 @@ fn only_a_bare_syntax_check_of_a_shell_script_passes() {
         "bash -n +n run.sh",
         "bash -n",
         "bash -n $X",
+        "BASH_ENV=/tmp/x bash -n run.sh",
+        "ZDOTDIR=/tmp/x zsh -n run.sh",
+        "env BASH_ENV=/tmp/x bash -n run.sh",
         "bash -n \"$X\"",
         "bash -nx run.sh",
         "bash +n run.sh",

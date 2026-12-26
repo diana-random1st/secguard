@@ -207,6 +207,7 @@ const STATE_CHANGING: &[&str] = &[
     "print",
     "printf",
     "pushd",
+    "r",
     "readarray",
     "readonly",
     "repeat",
@@ -287,7 +288,10 @@ fn stateless_block(block: Node<'_>, bytes: &[u8]) -> bool {
                         .is_some_and(|name| ordinary_variable(text(name)))
             }
             // `((x = 1))` parses as a test too.
-            "test_command" => !text(node).starts_with("(("),
+            "test_command" => {
+                let evaluated = evaluates_operands(text(node)) && text(node).contains('\'');
+                !evaluated && !text(node).starts_with("((")
+            }
             "command" => stateless_command(node, bytes),
             // `X=1 cmd` sets X for cmd only; any other assignment stays.
             "variable_assignment" => node.parent().is_some_and(|parent| {
@@ -333,6 +337,102 @@ fn stateless_block(block: Node<'_>, bytes: &[u8]) -> bool {
         stack.extend(node.children(&mut cursor));
     }
     true
+}
+
+/// Programs that only print or test their arguments, whatever those are.
+///
+/// Left out on purpose: `uniq`, `sort`, `xxd`, `base64`, `tree` and `file`
+/// (an operand or option names an output file), `sed`, `awk`, `find`, `rg`
+/// and `xargs` (one can run a program).
+const PRINTS_ONLY: &[&str] = &[
+    "basename", "cat", "cmp", "command", "cut", "df", "diff", "dirname", "du", "echo", "false",
+    "grep", "head", "jq", "ls", "md5", "nl", "pgrep", "printf", "readlink", "realpath", "shasum",
+    "sleep", "stat", "tail", "test", "tr", "true", "wc",
+];
+
+/// Whether `[ ]`, `[[ ]]` or `test` compares numbers or takes `-v`: the shell
+/// then evaluates an operand, and `a[$(cmd)]` in one runs cmd.
+fn evaluates_operands(text: &str) -> bool {
+    ["-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-v"]
+        .iter()
+        .any(|operator| text.split_whitespace().any(|word| word == *operator))
+}
+
+/// Whether no loop or `read` variable of this source reaches a command that
+/// could act on its value.
+///
+/// The rules see `terraform $a`, not `terraform destroy`, so a word named in
+/// a loop header would pass them. The variable outlives its loop, so every
+/// command of the source counts, also one that holds the use in a `$(...)`.
+/// An `alias`, `eval` or sourced file can change what any command here means.
+fn loop_variables_stay_text(root: Node<'_>, bytes: &[u8]) -> bool {
+    let text = |node: Node<'_>| node.utf8_text(bytes).unwrap_or("");
+    let program = |node: Node<'_>| {
+        node.child_by_field_name("name")
+            .map(|name| decode_token(text(name)).replace(['\'', '"'], ""))
+    };
+    let mut names: Vec<&str> = Vec::new();
+    let mut uses = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "for_statement" => names.extend(node.child_by_field_name("variable").map(text)),
+            "simple_expansion" | "expansion" => uses.push(node),
+            "command" => match program(node).as_deref() {
+                Some("read") => {
+                    let mut args = node.walk();
+                    names.extend(node.children_by_field_name("argument", &mut args).map(text));
+                }
+                Some("alias" | "eval" | "source" | "." | "hash" | "enable" | "builtin") => {
+                    return false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        stack.extend(node.children(&mut cursor));
+    }
+    uses.into_iter().all(|used| {
+        let used_name = text(used).trim_matches(['$', '{', '}']);
+        if !names.contains(&used_name) {
+            return true;
+        }
+        // `X=$name cmd` hands the value to cmd as X, not as an argument.
+        let mut prefix = false;
+        let mut ancestor = used.parent();
+        while let Some(node) = ancestor {
+            let parent = node.parent();
+            match node.kind() {
+                "variable_assignment" => {
+                    prefix = parent.is_some_and(|parent| {
+                        parent.kind() == "command" && program(parent).is_some()
+                    });
+                    if !prefix {
+                        return false;
+                    }
+                }
+                "command" if prefix => prefix = false,
+                "command" => {
+                    let program = program(node).unwrap_or_default();
+                    let evaluates = match program.as_str() {
+                        "test" => evaluates_operands(text(node)),
+                        // zsh evaluates the operand of a numeric conversion.
+                        "printf" => text(node).replace("%s", "").contains('%'),
+                        _ => false,
+                    };
+                    if evaluates || !PRINTS_ONLY.contains(&program.as_str()) {
+                        return false;
+                    }
+                }
+                "test_command" if evaluates_operands(text(node)) => return false,
+                "declaration_command" => return false,
+                _ => {}
+            }
+            ancestor = parent;
+        }
+        true
+    })
 }
 
 /// A command that leaves the shell it runs in as it was.
@@ -1124,6 +1224,8 @@ struct Walker<'a> {
     /// replaced by [`CD_FAILED`], which runs nothing, and `&&` after one
     /// skips its right side (see [`other_readings`]).
     cd_fails: bool,
+    /// [`loop_variables_stay_text`] for this source, once a block asked.
+    loop_text: Option<bool>,
 }
 
 /// Names we trust to resolve from process env at parse time.
@@ -1148,6 +1250,7 @@ impl<'a> Walker<'a> {
             bindings: HashMap::new(),
             extra_readings: 0,
             cd_fails: false,
+            loop_text: None,
         }
     }
 
@@ -1278,6 +1381,17 @@ impl<'a> Walker<'a> {
         }
     }
 
+    fn loop_variables_stay_text(&mut self, node: Node<'_>) -> bool {
+        let bytes = self.src;
+        *self.loop_text.get_or_insert_with(|| {
+            let mut root = node;
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            loop_variables_stay_text(root, bytes)
+        })
+    }
+
     /// `left && right` whose left side cannot succeed in this reading.
     fn left_of_and_fails(&self, list: Node<'_>) -> bool {
         let mut cursor = list.walk();
@@ -1324,7 +1438,9 @@ impl<'a> Walker<'a> {
                 self.handle_file_redirect(node, wrappers, remote, chrooted);
             }
             "for_statement" | "while_statement" | "if_statement"
-                if relaxing() && stateless_block(node, self.src) =>
+                if relaxing()
+                    && stateless_block(node, self.src)
+                    && self.loop_variables_stay_text(node) =>
             {
                 self.taint_loop_variable(node);
                 self.walk_named_children(node, wrappers, remote, chrooted);
@@ -2048,6 +2164,25 @@ impl<'a> Walker<'a> {
             reading_literal.fill(false);
             equals_literal.fill(false);
         }
+        // `GIT_EXTERNAL_DIFF=x git diff` and `BASH_ENV=x bash -n f` run x, so
+        // with any other prefix no form of git or a shell is known.
+        let harmless_prefix = |name: &str| name.starts_with("LC_") || matches!(name, "LANG" | "TZ");
+        let prefixed = children.iter().any(|child| {
+            child.kind() == "variable_assignment"
+                && !harmless_prefix(self.text(*child).split('=').next().unwrap_or(""))
+        });
+        if prefixed
+            && argv.first().is_some_and(|head| {
+                matches!(
+                    basename(head),
+                    "git" | "bash" | "sh" | "zsh" | "ksh" | "dash"
+                )
+            })
+        {
+            literal.fill(false);
+            reading_literal.fill(false);
+            equals_literal.fill(false);
+        }
         // `cd '/x/dir'/sub`: a decoded target that is literal is the
         // directory the shell enters, so it is tracked, not left opaque.
         let decoded_cd = (relaxing()
@@ -2339,7 +2474,12 @@ impl<'a> Walker<'a> {
                         return;
                     }
                 };
+                // An eval body runs in this shell and leaves its loop
+                // variables to the commands after it.
+                let gate = (current_argv.first().map(String::as_str) == Some("eval"))
+                    .then(PlainGate::close);
                 let parsed = parse_with_cwd(&body_to_parse, self.cwd.as_deref());
+                drop(gate);
                 if parsed.had_error {
                     self.push_shell_effect(
                         "__shell_unmodeled__",

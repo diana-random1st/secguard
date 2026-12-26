@@ -216,6 +216,17 @@ fn git_short_with_value(subcommand: &str, arg: &str) -> bool {
             && (rest == "e" || rest.strip_prefix(['A', 'B', 'C', 'm']).is_some_and(count))
 }
 
+/// Whether an option takes the next word as its value, whatever that is:
+/// `git grep -e -- -Ox` searches for `--` and still reads `-Ox` as an option.
+fn git_takes_next(subcommand: &str, arg: &str) -> bool {
+    matches!(
+        arg,
+        "--match" | "--contains" | "--merged" | "--no-merged" | "--points-at" | "--max-count"
+    ) || arg.len() == 2
+        && git_short_with_value(subcommand, arg)
+        && !arg.ends_with(|c: char| c == 'M' || c.is_ascii_digit())
+}
+
 /// `--grep='a*b'` or `-S'a*b'`: argv keeps the quote marks of a value glued
 /// to its option, so the word is not reported literal. The caller has a
 /// literal subcommand, so the source is plain and the word ends where the
@@ -248,12 +259,26 @@ pub(crate) fn git_reads(command: &EffectiveCommand) -> bool {
     let Some(short) = git_short(subcommand) else {
         return false;
     };
-    let mut lists = !matches!(subcommand, "branch" | "tag" | "worktree" | "stash");
+    // `git worktree list`, `git stash list|show`: only right after the
+    // subcommand. `git stash -- list f` stashes the files `list` and `f`.
+    let action = args
+        .get(start + 1)
+        .filter(|_| command.is_literal(start + 2))
+        .map(String::as_str);
+    let mut lists = match subcommand {
+        "branch" | "tag" => false,
+        "worktree" => action == Some("list"),
+        "stash" => matches!(action, Some("list" | "show")),
+        _ => true,
+    };
     let mut operands = 0;
     let mut options = true;
     for (index, arg) in args.iter().enumerate().skip(start + 1) {
         if options && arg.starts_with('-') && arg.len() > 1 {
             if !command.is_literal(index + 1) && !quoted_value(subcommand, arg) {
+                return false;
+            }
+            if index > start + 1 && git_takes_next(subcommand, &args[index - 1]) {
                 return false;
             }
             if arg == "--" {
@@ -287,12 +312,6 @@ pub(crate) fn git_reads(command: &EffectiveCommand) -> bool {
         // `ext::sh -c ...` names a program as the remote.
         if subcommand == "ls-remote" && arg.contains("::") {
             return false;
-        }
-        // `git worktree list`, `git stash list|show`: the first operand is
-        // the action.
-        if operands == 0 && command.is_literal(index + 1) {
-            lists |= subcommand == "worktree" && arg == "list"
-                || subcommand == "stash" && matches!(arg.as_str(), "list" | "show");
         }
         operands += 1;
     }
@@ -340,6 +359,8 @@ pub(crate) fn sed_form(command: &EffectiveCommand) -> Option<SedForm> {
     };
     let mut positional = Vec::new();
     let mut options = true;
+    // BSD sed reads the first operand as the suffix, the next as the script.
+    let mut script_is_suffix = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -370,12 +391,18 @@ pub(crate) fn sed_form(command: &EffectiveCommand) -> Option<SedForm> {
                         if !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
                             return None;
                         }
-                        // BSD sed takes the suffix as the next word.
-                        if rest.is_empty()
-                            && args.get(index + 1).is_some_and(String::is_empty)
-                            && literal(index + 1)
-                        {
-                            index += 1;
+                        // BSD sed takes the suffix as the next word, also
+                        // when that word is meant to be the script.
+                        if rest.is_empty() {
+                            if args.get(index + 1).is_some_and(String::is_empty)
+                                && literal(index + 1)
+                            {
+                                index += 1;
+                            } else {
+                                script_is_suffix = args
+                                    .get(index + 1)
+                                    .is_some_and(|next| !next.starts_with('-'));
+                            }
                         }
                         break;
                     }
@@ -390,6 +417,16 @@ pub(crate) fn sed_form(command: &EffectiveCommand) -> Option<SedForm> {
             return None;
         }
         form.scripts.push(script(positional.remove(0))?);
+    }
+    // A plain path, which no sed reads as `w FILE`.
+    let path = |word: &str| {
+        !word.contains("w/")
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./-+@%=".contains(c))
+    };
+    if script_is_suffix && !positional.iter().all(|&index| path(&args[index])) {
+        return None;
     }
     let files_known = positional
         .iter()

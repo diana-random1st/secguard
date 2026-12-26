@@ -26,6 +26,14 @@ impl PlainGate {
     }
 }
 
+impl PlainGate {
+    /// Nothing relaxes while this is held.
+    pub(crate) fn close() -> Self {
+        let enclosing = PLAIN.with(|plain| plain.replace(false));
+        Self { enclosing }
+    }
+}
+
 impl Drop for PlainGate {
     fn drop(&mut self) {
         PLAIN.with(|plain| plain.set(self.enclosing));
@@ -50,13 +58,16 @@ enum Quote {
 /// non-ASCII characters, a backslash before a blank or next to a quote, an
 /// escape a shell processes inside double quotes, ANSI-C and translated strings, `$((`, zsh `$~`, `$=`,
 /// `$^` and subscripts, `${...}` with operators, backquotes, heredocs and
-/// here-strings, quotes or parentheses inside `$(...)`, and `#` inside a word.
+/// here-strings, quotes or parentheses inside `$(...)`, `#` inside a word, and
+/// zsh `>!`, which tree-sitter reads as a redirect to a file named `!`.
 pub(crate) fn plain_source(source: &str) -> bool {
     let bytes = source.as_bytes();
     if bytes
         .iter()
         .any(|&b| !(0x20..=0x7e).contains(&b) && b != b'\n')
         || source.contains("<<")
+        || source.contains(">!")
+        || source.contains(">&!")
         || source.contains('`')
     {
         return false;
@@ -190,6 +201,9 @@ mod tests {
             "echo $\"x\"",
             "echo $((1))",
             "echo $X[1]",
+            "echo x >! f",
+            "echo x >>! f",
+            "echo x >&! f",
             "echo $?[1]",
             "echo ${X:-y}",
             "echo ${1}",
