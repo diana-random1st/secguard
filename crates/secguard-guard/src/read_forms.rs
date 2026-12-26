@@ -423,12 +423,14 @@ pub(crate) fn sed_form(command: &EffectiveCommand) -> Option<SedForm> {
         }
         form.scripts.push(script(positional.remove(0))?);
     }
-    // A plain path, which no sed reads as `w FILE`.
+    // A plain path, which no sed reads as `w FILE`, `1wFILE` or `/x/wFILE`.
     let path = |word: &str| {
-        !word.contains("w/")
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_./-+@%=".contains(c))
+        let after_line = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        let writes = after_line.starts_with('w')
+            || word.contains("w/")
+            || word.starts_with('/') && word.contains("/w");
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_./-+@%=".contains(c);
+        !writes && word.chars().all(plain)
     };
     if script_is_suffix && !positional.iter().all(|&index| path(&args[index])) {
         return None;

@@ -157,10 +157,15 @@ pub(crate) fn plain_source(source: &str) -> bool {
 fn sets_startup_variable(source: &str) -> bool {
     source.split('=').any(|before| {
         let name = before
+            .trim_end_matches('+')
             .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .next()
             .unwrap_or("");
-        name.starts_with("GIT_") || matches!(name, "BASH_ENV" | "ENV" | "ZDOTDIR")
+        name.starts_with("GIT_")
+            || matches!(
+                name,
+                "BASH_ENV" | "ENV" | "HOME" | "XDG_CONFIG_HOME" | "ZDOTDIR"
+            )
     })
 }
 
@@ -218,6 +223,8 @@ mod tests {
             "echo x >! f",
             "set -a; GIT_EXTERNAL_DIFF=x; git diff",
             "BASH_ENV=x bash -n f",
+            "set -a; GIT_EXTERNAL_DIFF+=x; git diff",
+            "HOME=/x git diff",
             "echo x >>! f",
             "echo x >&! f",
             "echo $?[1]",

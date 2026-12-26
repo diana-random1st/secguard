@@ -288,6 +288,37 @@ fn zsh_special(name: &str) -> bool {
     ZSH.contains(&name)
 }
 
+/// Uppercase names a shell, or the loader of every program, acts on: `PS4`
+/// runs code under `set -x`, `PATH` picks the programs.
+fn shell_reads(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "BASH", "DYLD_", "LD_", "PROMPT", "PS", "RPROMPT", "TRAP", "ZSH",
+    ];
+    const NAMES: &[&str] = &[
+        "CDPATH",
+        "EDITOR",
+        "ENV",
+        "EXECIGNORE",
+        "FCEDIT",
+        "FIGNORE",
+        "FPATH",
+        "GLOBIGNORE",
+        "HOME",
+        "IFS",
+        "NULLCMD",
+        "OLDPWD",
+        "PAGER",
+        "PATH",
+        "PWD",
+        "READNULLCMD",
+        "SHELL",
+        "SHELLOPTS",
+        "VISUAL",
+        "ZDOTDIR",
+    ];
+    NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
 /// A variable no shell gives a meaning: assigning it changes nothing but
 /// what `$NAME` expands to.
 fn ordinary_variable(name: &str) -> bool {
@@ -409,18 +440,21 @@ fn evaluates_operands(text: &str) -> bool {
 /// a `$(...)`, must be known to only print or test it.
 fn source_keeps_meaning(root: Node<'_>, bytes: &[u8]) -> bool {
     let text = |node: Node<'_>| node.utf8_text(bytes).unwrap_or("");
-    let mut names: Vec<&str> = Vec::new();
+    // The shell copies a value into these: the last argument, a regex match.
+    let mut names = vec!["_", "MATCH", "match", "BASH_REMATCH", "REPLY", "reply"];
     let mut uses = Vec::new();
+    let mut evaluated = Vec::new();
     let mut stack = vec![root];
     let mut cursor = root.walk();
     while let Some(node) = stack.pop() {
         match node.kind() {
             "for_statement" => names.extend(node.child_by_field_name("variable").map(text)),
             "simple_expansion" | "expansion" => uses.push(node),
+            "test_command" if evaluates_operands(text(node)) => evaluated.push(text(node)),
             // `aliases[f]=...` and `functions=(...)` define commands in zsh.
             "variable_assignment" => {
                 let name = node.child_by_field_name("name").map(text).unwrap_or("");
-                if !is_valid_var_name(name) || zsh_special(name) {
+                if !is_valid_var_name(name) || zsh_special(name) || shell_reads(name) {
                     return false;
                 }
             }
@@ -436,6 +470,11 @@ fn source_keeps_meaning(root: Node<'_>, bytes: &[u8]) -> bool {
             _ => {}
         }
         stack.extend(node.children(&mut cursor));
+    }
+    // `[[ a -eq 1 ]]` evaluates the value of `a` without a `$`.
+    let bare = |test: &str| test.split_whitespace().any(|word| names.contains(&word));
+    if evaluated.into_iter().any(bare) {
+        return false;
     }
     uses.into_iter()
         .filter(|used| names.contains(&text(*used).trim_matches(['$', '{', '}'])))
