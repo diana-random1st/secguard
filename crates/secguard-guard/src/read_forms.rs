@@ -366,6 +366,10 @@ pub(crate) fn sed_form(command: &EffectiveCommand) -> Option<SedForm> {
         let arg = args[index].as_str();
         if !options || !arg.starts_with('-') || arg == "-" {
             positional.push(index);
+        } else if !positional.is_empty() {
+            // GNU sed still reads an option here. BSD sed does not, so the
+            // first operand is its script even when `-e` follows.
+            return None;
         } else if !literal(index) {
             return None;
         } else if arg == "--" {
@@ -387,8 +391,9 @@ pub(crate) fn sed_form(command: &EffectiveCommand) -> Option<SedForm> {
                     }
                     'i' => {
                         form.in_place = true;
-                        // A suffix may hold `/` or `*` and name another file.
-                        if !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
+                        // The copy gets the suffix: `-i.toml` writes
+                        // `settings.toml` when it edits `settings`.
+                        if !matches!(rest, "" | ".bak" | ".orig" | ".old" | ".tmp") {
                             return None;
                         }
                         // BSD sed takes the suffix as the next word, also

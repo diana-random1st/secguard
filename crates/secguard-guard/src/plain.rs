@@ -59,7 +59,8 @@ enum Quote {
 /// escape a shell processes inside double quotes, ANSI-C and translated strings, `$((`, zsh `$~`, `$=`,
 /// `$^` and subscripts, `${...}` with operators, backquotes, heredocs and
 /// here-strings, quotes or parentheses inside `$(...)`, `#` inside a word, and
-/// zsh `>!`, which tree-sitter reads as a redirect to a file named `!`.
+/// zsh `>!`, which tree-sitter reads as a redirect to a file named `!`. Also
+/// kept out: a variable that makes git or a shell run a program.
 pub(crate) fn plain_source(source: &str) -> bool {
     let bytes = source.as_bytes();
     if bytes
@@ -68,6 +69,7 @@ pub(crate) fn plain_source(source: &str) -> bool {
         || source.contains("<<")
         || source.contains(">!")
         || source.contains(">&!")
+        || sets_startup_variable(source)
         || source.contains('`')
     {
         return false;
@@ -150,6 +152,18 @@ pub(crate) fn plain_source(source: &str) -> bool {
     quote == Quote::None && substitution == 0
 }
 
+/// Whether the source sets a variable that names a program or file for git or
+/// a shell, as a prefix or, after `set -a`, in a command of its own.
+fn sets_startup_variable(source: &str) -> bool {
+    source.split('=').any(|before| {
+        let name = before
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        name.starts_with("GIT_") || matches!(name, "BASH_ENV" | "ENV" | "ZDOTDIR")
+    })
+}
+
 /// The text after a `$`: `Some(true)` for `$(`, `Some(false)` for `$NAME`,
 /// `${NAME}` and `$?`, `None` for anything else.
 fn plain_expansion(rest: &str) -> Option<bool> {
@@ -202,6 +216,8 @@ mod tests {
             "echo $((1))",
             "echo $X[1]",
             "echo x >! f",
+            "set -a; GIT_EXTERNAL_DIFF=x; git diff",
+            "BASH_ENV=x bash -n f",
             "echo x >>! f",
             "echo x >&! f",
             "echo $?[1]",
