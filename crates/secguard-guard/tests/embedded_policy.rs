@@ -290,7 +290,7 @@ pattern = "git clean"
     let expanded = check("git clean -f \"$NAME\"");
     assert_eq!(expanded.action, Action::Block);
     assert!(!expanded.determinate);
-    let unsupported = check("while false; do echo test; done");
+    let unsupported = check("while false; do X=1; done");
     assert_eq!(unsupported.action, Action::Block);
     assert!(!unsupported.determinate);
 }

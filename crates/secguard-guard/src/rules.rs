@@ -12,6 +12,7 @@
 use crate::ast::{EffectiveCommand, SpanKind};
 use crate::config::GuardConfig;
 use crate::matcher::{self, ListRule};
+use crate::read_forms::{commit_message, git_reads, sed_form};
 use crate::rule_id::RuleId;
 use std::path::{Component, Path, PathBuf};
 
@@ -44,18 +45,10 @@ fn basename(path: &str) -> &str {
 fn read_only(command: &EffectiveCommand) -> bool {
     match command.head().map(basename) {
         Some("cat" | "echo" | "file" | "head" | "ls" | "printf" | "stat" | "tail" | "wc") => true,
-        // Only simple read subcommands, never arbitrary git options or aliases.
-        // Every word must be literal: `git log "$OUT"` with
-        // OUT='--output=FILE' writes FILE.
-        Some("git") => {
-            matches!(
-                command.args().first().map(String::as_str),
-                Some("status" | "log" | "show" | "ls-files" | "rev-parse")
-            ) && (1..command.argv.len()).all(|index| command.is_literal(index))
-                && command.args()[1..]
-                    .iter()
-                    .all(|arg| !arg.starts_with('-') || arg == "--")
-        }
+        // Only listed subcommands and options, and no word that can turn into
+        // one: `git log "$OUT"` with OUT='--output=FILE' writes FILE.
+        Some("git") => git_reads(command),
+        Some("sed") => sed_form(command).is_some_and(|form| !form.in_place),
         _ => false,
     }
 }
@@ -133,24 +126,44 @@ pub(crate) fn classify_self_approval(
                         || arg.starts_with('-') && !arg.starts_with("--") && arg.contains('R')
                 });
 
+        // A sed script and a commit message are text, not paths. An unknown
+        // sed script (`w FILE`) keeps every word a possible path.
+        let sed_scripts = (head == Some("sed"))
+            .then(|| sed_form(command))
+            .flatten()
+            .map(|form| form.scripts);
+        let is_text = |index: usize| match head {
+            Some("sed") => sed_scripts.as_ref().is_some_and(|s| s.contains(&index)),
+            Some("git") => commit_message(command, index),
+            _ => false,
+        };
+        let known_text = head != Some("sed") || sed_scripts.is_some();
+
         let generic_paths = || {
             let mut options = !output;
-            command.args().iter().filter_map(move |operand| {
-                if options && operand == "--" {
-                    options = false;
-                    return None;
-                }
-                // Some programs also accept path values attached to options.
-                let path = if options {
-                    operand
-                        .strip_prefix('-')
-                        .and_then(|flag| flag.split_once('='))
-                        .map_or(operand.as_str(), |(_, path)| path)
-                } else {
-                    operand.as_str()
-                };
-                Some((path, false, !options || !path.starts_with('-')))
-            })
+            command
+                .args()
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, operand)| {
+                    if is_text(index) {
+                        return None;
+                    }
+                    if options && operand == "--" {
+                        options = false;
+                        return None;
+                    }
+                    // Some programs also accept path values attached to options.
+                    let path = if options {
+                        operand
+                            .strip_prefix('-')
+                            .and_then(|flag| flag.split_once('='))
+                            .map_or(operand.as_str(), |(_, path)| path)
+                    } else {
+                        operand.as_str()
+                    };
+                    Some((path, false, !options || !path.starts_with('-')))
+                })
         };
         let modeled_paths = copy_paths.iter().flat_map(|paths| {
             paths
@@ -172,9 +185,13 @@ pub(crate) fn classify_self_approval(
                 Err(()) if (output || known_writer) && check_uncertainty => unresolved = true,
                 _ => {}
             }
+            // Expansion characters in a word the shell passes as written
+            // are part of a file name. git expands pathspecs itself, so its
+            // operands stay scanned.
+            let as_written = head != Some("git") && known_text && literal_operand(command, operand);
             if (output || known_writer)
                 && check_uncertainty
-                && (operand.contains(['$', '`', '*', '?', '[', '{', '~'])
+                && (!as_written && operand.contains(['$', '`', '*', '?', '[', '{', '~'])
                     || command.cwd.is_none() && !Path::new(operand).is_absolute())
             {
                 unresolved = true;
@@ -188,6 +205,21 @@ pub(crate) fn classify_self_approval(
         ));
     }
     None
+}
+
+/// Whether `operand`, a slice of one of the command's arguments, lies in a
+/// word the shell leaves as written. A path the rules built (a copied child)
+/// is in no argument and is not literal.
+fn literal_operand(command: &EffectiveCommand, operand: &str) -> bool {
+    let start = operand.as_ptr() as usize;
+    let end = start + operand.len();
+    command.args().iter().enumerate().any(|(index, arg)| {
+        let base = arg.as_ptr() as usize;
+        !operand.is_empty()
+            && base <= start
+            && end <= base + arg.len()
+            && command.is_literal(index + 1)
+    })
 }
 
 fn protected_write() -> RuleHit {

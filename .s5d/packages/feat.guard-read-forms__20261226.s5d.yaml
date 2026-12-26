@@ -1,0 +1,191 @@
+s5d: '1.0'
+id: feat.guard-read-forms
+version: 1.0.0
+product: secguard
+tier: standard
+allow_update: true
+meta:
+  title: The guard recognises plain reads, loops and literal edits
+  date: 2026-12-26
+  reuse_considered:
+  - feat.guard-indirection-hardening
+  - feat.enforcement-coverage-matrix
+  - feat.bash-guard-rule-expansion
+context: |
+  ## Problem
+  A replay of 14 days of real agent commands (34481 distinct commands, none
+  executed) gave 1130 blocks that say only that the guard did not understand
+  the command. The block cannot be approved. Most of the commands only read,
+  or edit a file whose name is written out:
+
+  1. git reads: `git tag -l "v2026*"`, `git -C DIR log --oneline`,
+     `git ls-remote origin "refs/tags/v1*"`, and a commit message that holds
+     a glob character.
+  2. sed without -i: `sed -n 1,80p ~/x.md`, `sed 's/a*/b/' f.txt`.
+  3. Loops and conditions whose body changes no shell state:
+     `until test -s f; do sleep 5; done`, `for f in a b; do wc -l "$f"; done`.
+  4. `sed -i 's/a*/b/' f.txt`, where the script is quoted and the file named.
+  5. `bash -n script.sh`, which runs nothing.
+  6. `cd '/x/dir'/sub && make`, which the open parser fixes (PR 12) newly
+     block although the target is fully written out.
+
+  An earlier branch, feat/guard-word-literalness, covers a part of this. Four
+  review rounds found bypasses in it, most of them through its tracking of
+  `cd ~` over HOME.
+
+  ## Goal
+  The commands above are allowed when nothing they can write is protected or
+  unknown. An agent gains nothing by a loop, a quote or an option that it
+  would not get by typing the plain command.
+
+  ## Out of scope
+  - `bash script.sh` stays blocked: the guard does not read the script.
+  - `cd ~` and relative cd targets still drop the tracked directory.
+  - Loops whose body holds cd, an assignment, export, eval or a function.
+  - Heredocs, `$((...))`, ANSI-C strings and other shapes outside a plain
+    source keep every block they have.
+
+  ## Privacy
+  Classification: Internal
+workflow:
+  mode: plan
+  target_architecture:
+    summary: |
+      One gate decides whether any verdict may relax: plain_source() admits a
+      source made only of shapes that tree-sitter, bash and zsh read alike. It
+      is checked at every nesting level, and a body inside a source that is not
+      plain never relaxes. When the gate is closed, no word is reported
+      literal and every marker is emitted as before.
+
+      read_forms.rs holds the allowlists. A git command is a read when its
+      subcommand and every option are listed and no other word can turn into an
+      option. A sed command is a read when it has no -i and its script parses
+      as addresses and commands that write no file and run no program. Any word
+      or option that is not listed sends the command to the checks it gets
+      today.
+
+      A loop or condition gets no unmodeled marker when its subtree holds only
+      listed node kinds, every program name in it is a plain word, and none of
+      them changes shell state. The commands in it are still classified one by
+      one. The loop variable is always unknown.
+
+      The expansion-character scan skips an operand only when the shell passes
+      that word exactly as written. git expands pathspecs itself, so its
+      operands stay scanned, except the value of a commit message option.
+    invariants:
+    - gate_first - nothing relaxes in a source, or inside a body, that is not plain
+    - allowlist_only - an option, sed command or node kind that is not listed keeps the block
+    - body_still_checked - every command inside a loop gets the verdict it has outside one
+    - unknown_stays_unresolved - a writer with a word the shell expands is unresolved, as before
+    - protected_paths_hold - no new path lets a write to a protected policy file through
+  delivery_strategy:
+    summary: |
+      One branch on top of fix/guard-parser-gaps, which closes the known
+      parser misreads first. Slices: the gate, the literal operand scan and the
+      decoded cd target, git and sed reads, loops, bash -n.
+    rationale: |
+      Relaxed verdicts sit on top of the parser, so they must not be built on
+      a base with known misreads. Allowlists fail closed: a missed option costs
+      one block, not a bypass. `cd ~` is left out because it caused most of the
+      earlier bypasses and accounts for 17 of the 1130 blocks.
+  phases:
+  - id: prototype
+    title: Prototype
+    scope: Reduce unknowns before committed implementation
+    roles:
+    - owner
+    - implementer
+    acceptance:
+    - The replay of real commands reproduces the blocks of the installed guard
+    rollback:
+    - Discard spike output if assumptions fail
+  - id: build
+    title: Build
+    scope: Implement approved scope and pass local gates
+    roles:
+    - implementer
+    - reviewer
+    acceptance:
+    - Declared gates pass
+    - Change matches approved scope
+    - Every example under Problem is Allow in contextual mode with a directory that is not protected
+    - rm -rf, a protected write, eval, a variable program name and a nested bash -c keep their verdict inside for, while, until and if
+    - git --output, --upload-pack, -c, --ext-diff and grep -O, and the sed commands w, W, r, e and s///w and s///e, are never classified as reads
+    - A replay of the real commands against fix/guard-parser-gaps weakens only commands of the listed classes
+    - An independent review finds no open bypass
+    rollback:
+    - Revert or reconcile if gates or review fail
+  - id: measure
+    title: Measure
+    scope: Collect telemetry and close the loop with an explicit verdict
+    roles:
+    - owner
+    - verifier
+    acceptance:
+    - Diana's guard log over one week of agent sessions shows the unresolved blocks of the allowed classes gone
+    - No protected-path write reached Allow in that week
+    rollback:
+    - Iterate or kill if evidence stays weak
+  role_map:
+    owner: human
+    implementer: coder
+    verifier: reviewer
+    reviewer: reviewer
+  review_policy: {}
+  execution_mode:
+    engine: manual
+    stop_conditions:
+    - Phase acceptance reached
+    - Approved scope exhausted
+    - New decision required
+artifacts:
+  products:
+  - id: secguard
+    name: secguard
+  domains:
+  - id: guard
+    name: Guard
+    product: secguard
+    classification: core
+    description: Shell-command classification before agent execution.
+  capabilities:
+  - id: cap.guard-read-forms
+    domain: guard
+    name: guard read forms
+  containers:
+  - id: secguard-guard-crate
+    name: secguard-guard
+    system: secguard-system
+    description: Guard library crate that the CLI and MCP server depend on.
+  features:
+  - id: feat.guard-read-forms
+    product: secguard
+    name: guard-read-forms
+  components:
+  - id: comp.guard-read-forms
+    feature: feat.guard-read-forms
+    domain: guard
+    container: secguard-guard-crate
+    name: guard read forms component
+    paths:
+    - crates/secguard-guard/src/ast.rs
+    - crates/secguard-guard/src/rules.rs
+    - crates/secguard-guard/src/plain.rs
+    - crates/secguard-guard/src/read_forms.rs
+    - crates/secguard-guard/src/lib.rs
+    - crates/secguard-guard/tests/
+  systems:
+  - id: secguard-system
+    name: secguard
+    product: secguard
+    description: 3-level security toolkit for AI agents.
+links:
+  feature_to_domain:
+  - feature: feat.guard-read-forms
+    domain: guard
+  component_to_capability:
+  - component: comp.guard-read-forms
+    capability: cap.guard-read-forms
+gates:
+- kind: schema
+- kind: graph

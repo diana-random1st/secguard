@@ -8,12 +8,13 @@ modules:
     name: crates
     path: crates
     language: Mixed
-    file_count: 212
+    file_count: 215
   status: partial
   specs:
   - feat.bash-guard-rule-expansion
   - feat.enforcement-coverage-matrix
   - feat.guard-indirection-hardening
+  - feat.guard-read-forms
 - module:
     name: deploy
     path: deploy
