@@ -1,4 +1,4 @@
-revision: 6
+revision: 7
 spec_ref: feat.guard-read-forms__20261226.s5d.yaml
 spec_sha256: sha256:595f3a3b30257260cc575905a7027356ccc1cd8cc90455f225e6d895bdca5da6
 status: approved
@@ -37,7 +37,31 @@ preview:
     delete: 0
   log: null
 reflection: null
-gate_results: []
+gate_results:
+- kind: schema
+  status: passed
+  spec_sha256: sha256:595f3a3b30257260cc575905a7027356ccc1cd8cc90455f225e6d895bdca5da6
+  attempt: 1
+  timestamp: 2026-12-26T21:26:26.008616+00:00
+  log: schema validation passed (built-in)
+  exit_code: null
+  evidence_path: null
+  command: null
+  duration_ms: 0
+  waiver_expires_at: null
+  kind_class: eligibility
+- kind: graph
+  status: passed
+  spec_sha256: sha256:595f3a3b30257260cc575905a7027356ccc1cd8cc90455f225e6d895bdca5da6
+  attempt: 1
+  timestamp: 2026-12-26T21:26:26.008661+00:00
+  log: graph check passed (built-in)
+  exit_code: null
+  evidence_path: null
+  command: null
+  duration_ms: 0
+  waiver_expires_at: null
+  kind_class: eligibility
 decision: null
 verified_by: null
 drift_tolerance: null
