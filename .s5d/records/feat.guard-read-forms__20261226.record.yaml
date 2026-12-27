@@ -1,0 +1,67 @@
+revision: 7
+spec_ref: feat.guard-read-forms__20261226.s5d.yaml
+spec_sha256: sha256:595f3a3b30257260cc575905a7027356ccc1cd8cc90455f225e6d895bdca5da6
+status: approved
+sync_status: unknown
+status_history:
+- status: proposed
+  timestamp: 2026-12-26T20:45:08.033653+00:00
+- status: previewed
+  timestamp: 2026-12-26T20:45:25.148217+00:00
+- status: previewed
+  timestamp: 2026-12-26T20:45:50.506958+00:00
+- status: approved
+  timestamp: 2026-12-26T20:45:50.533154+00:00
+- status: previewed
+  timestamp: 2026-12-26T20:57:37.333224+00:00
+- status: approved
+  timestamp: 2026-12-26T20:57:37.363294+00:00
+approvals:
+- reviewer: roman@quandex.com
+  date: 2026-12-26T20:45:50.533152+00:00
+  spec_sha256: sha256:7b97fc582cb3e9e8e666b7da0fde66d03c6012d3cf3ba18a61be915c86a41dbe
+  diff_sha256: sha256:5e392e687cbecff30a77bc797266979b5dca7e8984f1b2c19c7e19479163aef1
+  open_questions_reason: The invariants are listed in target_architecture.invariants; Roman approved this scope in chat on 2026-12-26
+- reviewer: roman@quandex.com
+  date: 2026-12-26T20:57:37.363291+00:00
+  spec_sha256: sha256:595f3a3b30257260cc575905a7027356ccc1cd8cc90455f225e6d895bdca5da6
+  diff_sha256: sha256:5e392e687cbecff30a77bc797266979b5dca7e8984f1b2c19c7e19479163aef1
+  open_questions_reason: Same scope Roman approved in chat on 2026-12-26; the agent only added crates/secguard-guard/src/lib.rs (two mod lines) to the path list afterwards. The invariants are listed in target_architecture.invariants
+preview:
+  diff_sha256: sha256:5e392e687cbecff30a77bc797266979b5dca7e8984f1b2c19c7e19479163aef1
+  previewed_spec_sha256: sha256:595f3a3b30257260cc575905a7027356ccc1cd8cc90455f225e6d895bdca5da6
+  actions:
+    create: 3
+    link: 3
+    update: 4
+    delete: 0
+  log: null
+reflection: null
+gate_results:
+- kind: schema
+  status: passed
+  spec_sha256: sha256:595f3a3b30257260cc575905a7027356ccc1cd8cc90455f225e6d895bdca5da6
+  attempt: 1
+  timestamp: 2026-12-26T21:26:26.008616+00:00
+  log: schema validation passed (built-in)
+  exit_code: null
+  evidence_path: null
+  command: null
+  duration_ms: 0
+  waiver_expires_at: null
+  kind_class: eligibility
+- kind: graph
+  status: passed
+  spec_sha256: sha256:595f3a3b30257260cc575905a7027356ccc1cd8cc90455f225e6d895bdca5da6
+  attempt: 1
+  timestamp: 2026-12-26T21:26:26.008661+00:00
+  log: graph check passed (built-in)
+  exit_code: null
+  evidence_path: null
+  command: null
+  duration_ms: 0
+  waiver_expires_at: null
+  kind_class: eligibility
+decision: null
+verified_by: null
+drift_tolerance: null

@@ -13,6 +13,7 @@
 //! This module owns the first three steps. Rules in [`crate::rules`]
 //! consume the resulting [`EffectiveCommand`] stream as pure predicates.
 
+use crate::plain::{relaxing, PlainGate};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -141,6 +142,7 @@ pub(crate) fn parse_with_cwd(source: &str, cwd: Option<&str>) -> ParseResult {
 
 fn parse_reading(source: &str, cwd: Option<&str>) -> ParseResult {
     let _outermost = OutermostParse::enter();
+    let _gate = PlainGate::enter(source);
     let (mut result, cds, joined) = walk_source(source, cwd, false);
     // Readings the walk does not model are classified as extra commands, so
     // a verdict can only get stricter. A command the walk already holds is
@@ -155,7 +157,434 @@ fn parse_reading(source: &str, cwd: Option<&str>) -> ParseResult {
             result.commands.push(command);
         }
     }
+    // Literal words relax the protected-write check and the read forms, so
+    // outside a plain source no word is reported literal.
+    if !relaxing() {
+        for command in &mut result.commands {
+            command.literal.clear();
+        }
+    }
     result
+}
+
+/// Shell builtins and zsh modifiers after which a later command, or the next
+/// turn of a loop, may run in another directory, with other variables or as
+/// another program. A loop that holds one keeps its unmodeled marker.
+const STATE_CHANGING: &[&str] = &[
+    "-",
+    ".",
+    "alias",
+    "autoload",
+    "bind",
+    "bindkey",
+    "builtin",
+    "cd",
+    "chdir",
+    "command",
+    "compadd",
+    "compgen",
+    "complete",
+    "compopt",
+    "coproc",
+    "declare",
+    "dirs",
+    "disable",
+    "emulate",
+    "enable",
+    "eval",
+    "exec",
+    "export",
+    "fc",
+    "float",
+    "function",
+    "functions",
+    "getln",
+    "getopts",
+    "hash",
+    "history",
+    "integer",
+    "let",
+    "local",
+    "mapfile",
+    "nocorrect",
+    "noglob",
+    "popd",
+    "print",
+    "printf",
+    "private",
+    "pushd",
+    "pushln",
+    "r",
+    "readarray",
+    "readonly",
+    "rehash",
+    "repeat",
+    "sched",
+    "set",
+    "setopt",
+    "shift",
+    "shopt",
+    "source",
+    "strftime",
+    "sysopen",
+    "sysread",
+    "time",
+    "trap",
+    "typeset",
+    "unalias",
+    "unfunction",
+    "unhash",
+    "unset",
+    "unsetopt",
+    "vared",
+    "wait",
+    "zcompile",
+    "zcurses",
+    "zformat",
+    "zftp",
+    "zle",
+    "zmodload",
+    "zparseopts",
+    "zpty",
+    "zregexparse",
+    "zselect",
+    "zsocket",
+    "zstat",
+    "zstyle",
+    "zsystem",
+    "ztcp",
+    "ztie",
+];
+
+/// Lowercase names zsh ties to PATH and friends or reserves.
+fn zsh_special(name: &str) -> bool {
+    const ZSH: &[&str] = &[
+        "aliases",
+        "argv",
+        "cdpath",
+        "commands",
+        "dis_aliases",
+        "dis_functions",
+        "dis_galiases",
+        "dis_saliases",
+        "fignore",
+        "fpath",
+        "functions",
+        "galiases",
+        "histchars",
+        "mailpath",
+        "manpath",
+        "module_path",
+        "options",
+        "path",
+        "pipestatus",
+        "prompt",
+        "psvar",
+        "saliases",
+        "signals",
+        "status",
+        "watch",
+    ];
+    ZSH.contains(&name)
+}
+
+/// Uppercase names a shell, or the loader of every program, acts on: `PS4`
+/// runs code under `set -x`, `PATH` picks the programs.
+fn shell_reads(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "BASH", "DYLD_", "LD_", "PROMPT", "PS", "RPROMPT", "TRAP", "ZSH",
+    ];
+    const NAMES: &[&str] = &[
+        "CDPATH",
+        "EDITOR",
+        "ENV",
+        "EXECIGNORE",
+        "FCEDIT",
+        "FIGNORE",
+        "FPATH",
+        "GLOBIGNORE",
+        "HOME",
+        "IFS",
+        "NULLCMD",
+        "OLDPWD",
+        "PAGER",
+        "PATH",
+        "PWD",
+        "READNULLCMD",
+        "SHELL",
+        "SHELLOPTS",
+        "VISUAL",
+        "ZDOTDIR",
+    ];
+    NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// A variable no shell gives a meaning: assigning it changes nothing but
+/// what `$NAME` expands to.
+fn ordinary_variable(name: &str) -> bool {
+    is_valid_var_name(name)
+        && !zsh_special(name)
+        && (name.len() <= 2 || !name.contains(|c: char| c.is_ascii_uppercase()))
+        && name != "_"
+}
+
+/// Whether a loop or condition runs exactly the commands the walk finds in
+/// it, each as if it stood alone.
+///
+/// The walk visits every command once, in source order. That is what the
+/// shell does, any number of times, when nothing in the block carries state
+/// from one command to another: no cd, no assignment, no builtin that changes
+/// the shell. Only listed node kinds are accepted, and every program name
+/// must be a plain word.
+fn stateless_block(block: Node<'_>, bytes: &[u8]) -> bool {
+    let text = |node: Node<'_>| node.utf8_text(bytes).unwrap_or("");
+    let mut stack = vec![block];
+    let mut cursor = block.walk();
+    while let Some(node) = stack.pop() {
+        let accepted = match node.kind() {
+            "for_statement" => {
+                text(node).starts_with("for")
+                    && node
+                        .child_by_field_name("variable")
+                        .is_some_and(|name| ordinary_variable(text(name)))
+            }
+            // `((x = 1))` parses as a test too.
+            "test_command" => {
+                let evaluated = evaluates_operands(text(node)) && text(node).contains('\'');
+                !evaluated && !text(node).starts_with("((")
+            }
+            "command" => stateless_command(node, bytes),
+            // `X=1 cmd` sets X for cmd only; any other assignment stays.
+            "variable_assignment" => node.parent().is_some_and(|parent| {
+                parent.kind() == "command" && parent.child_by_field_name("name").is_some()
+            }),
+            "while_statement"
+            | "if_statement"
+            | "elif_clause"
+            | "else_clause"
+            | "do_group"
+            | "compound_statement"
+            | "subshell"
+            | "list"
+            | "pipeline"
+            | "negated_command"
+            | "redirected_statement"
+            | "file_redirect"
+            | "file_descriptor"
+            | "command_name"
+            | "word"
+            | "number"
+            | "string"
+            | "string_content"
+            | "raw_string"
+            | "concatenation"
+            | "simple_expansion"
+            | "expansion"
+            | "variable_name"
+            | "special_variable_name"
+            | "command_substitution"
+            | "unary_expression"
+            | "binary_expression"
+            | "parenthesized_expression"
+            | "test_operator"
+            | "regex"
+            | "extglob_pattern"
+            | "comment" => true,
+            _ => !node.is_named(),
+        };
+        if !accepted {
+            return false;
+        }
+        stack.extend(node.children(&mut cursor));
+    }
+    true
+}
+
+/// Programs that only print or test their arguments, whatever those are.
+///
+/// Left out on purpose: `uniq`, `sort`, `xxd`, `base64`, `tree` and `file`
+/// (an operand or option names an output file), `sed`, `awk`, `find`, `rg`
+/// and `xargs` (one can run a program).
+const PRINTS_ONLY: &[&str] = &[
+    "basename", "cat", "cmp", "command", "cut", "df", "diff", "dirname", "du", "echo", "false",
+    "grep", "head", "jq", "ls", "md5", "nl", "pgrep", "printf", "readlink", "realpath", "shasum",
+    "sleep", "stat", "tail", "tr", "true", "wc",
+];
+
+/// Variables that only select an account, a region or a language, so a
+/// command may get a loop value in one.
+const SELECTS_ONLY: &[&str] = &[
+    "AWS_DEFAULT_REGION",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+];
+
+/// Whether `[ ]` or `[[ ]]` compares numbers or takes `-v` or `-t`: a shell then
+/// evaluates an operand, and `a[$(cmd)]` in one runs cmd.
+fn evaluates_operands(text: &str) -> bool {
+    ["-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-v", "-t"]
+        .iter()
+        .any(|operator| text.contains(operator))
+}
+
+/// Whether the source around a block means what the walk reads in it.
+///
+/// Two things reach across the whole source. A builtin before the block
+/// (`alias`, `trap`, `eval`) can change what its commands do. And the rules
+/// see `terraform $a`, not the word a loop header or `read` gave `a`; that
+/// variable outlives its loop. So every command of the source must be known
+/// not to change the shell, and one that gets such a variable, also through
+/// a `$(...)`, must be known to only print or test it.
+fn source_keeps_meaning(root: Node<'_>, bytes: &[u8]) -> bool {
+    let text = |node: Node<'_>| node.utf8_text(bytes).unwrap_or("");
+    // The shell copies a value into these: the last argument, a regex match.
+    let mut names = vec!["_", "MATCH", "match", "BASH_REMATCH", "REPLY", "reply"];
+    let mut uses = Vec::new();
+    let mut evaluated = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "for_statement" => names.extend(node.child_by_field_name("variable").map(text)),
+            "simple_expansion" | "expansion" => uses.push(node),
+            "test_command" if evaluates_operands(text(node)) => evaluated.push(text(node)),
+            // `aliases[f]=...` and `functions=(...)` define commands in zsh.
+            "variable_assignment" => {
+                let name = node.child_by_field_name("name").map(text).unwrap_or("");
+                if !is_valid_var_name(name) || zsh_special(name) || shell_reads(name) {
+                    return false;
+                }
+            }
+            "command" => {
+                if node.child_by_field_name("name").map(text) == Some("read") {
+                    let mut args = node.walk();
+                    names.extend(node.children_by_field_name("argument", &mut args).map(text));
+                }
+                if !stateless_command(node, bytes) && !tracked_command(node, bytes) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        stack.extend(node.children(&mut cursor));
+    }
+    // `[[ a -eq 1 ]]` evaluates the value of `a` without a `$`.
+    let bare = |test: &str| test.split_whitespace().any(|word| names.contains(&word));
+    if evaluated.into_iter().any(bare) {
+        return false;
+    }
+    uses.into_iter()
+        .filter(|used| names.contains(&text(*used).trim_matches(['$', '{', '}'])))
+        .all(|used| only_printed(used, bytes))
+}
+
+/// `cd`, which the walk tracks, and `set` with options that only stop or
+/// trace a script. Neither may stand in a block.
+fn tracked_command(node: Node<'_>, bytes: &[u8]) -> bool {
+    let words: Vec<&str> = node
+        .utf8_text(bytes)
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    match words.as_slice() {
+        ["cd", ..] => true,
+        ["set", options @ ..] => options.iter().all(|option| {
+            *option == "pipefail"
+                || option
+                    .strip_prefix(['-', '+'])
+                    .is_some_and(|flags| flags.chars().all(|c| "euxo".contains(c)))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether every command that gets the value of this expansion only prints
+/// or tests it.
+fn only_printed(used: Node<'_>, bytes: &[u8]) -> bool {
+    let text = |node: Node<'_>| node.utf8_text(bytes).unwrap_or("");
+    let quoted = used
+        .parent()
+        .is_some_and(|parent| parent.kind() == "string");
+    // `X=$name cmd` hands the value to cmd as X, not as an argument.
+    let mut prefix = false;
+    let mut ancestor = used.parent();
+    while let Some(node) = ancestor {
+        let parent = node.parent();
+        match node.kind() {
+            "variable_assignment" => {
+                let name = node.child_by_field_name("name").map(text).unwrap_or("");
+                prefix = SELECTS_ONLY.contains(&name)
+                    && parent.is_some_and(|parent| {
+                        parent.kind() == "command" && parent.child_by_field_name("name").is_some()
+                    });
+                if !prefix {
+                    return false;
+                }
+            }
+            "command" if prefix => prefix = false,
+            "command" => {
+                let program = node.child_by_field_name("name").map(text).unwrap_or("");
+                // zsh evaluates the operand of a numeric conversion.
+                let evaluated = program == "printf" && text(node).replace("%s", "").contains('%');
+                if evaluated || !PRINTS_ONLY.contains(&program) {
+                    return false;
+                }
+            }
+            "test_command" => {
+                // An unquoted value in `[ ]` may split into `-v` and a name,
+                // and one without a written operator may be the operator.
+                let test = text(node);
+                let written = [" -", "=", "<", ">"].iter().any(|o| test.contains(o));
+                let whole = test.starts_with("[[") || quoted && written;
+                if evaluates_operands(test) || !whole {
+                    return false;
+                }
+            }
+            "declaration_command" => return false,
+            _ => {}
+        }
+        ancestor = parent;
+    }
+    true
+}
+
+/// A command that leaves the shell it runs in as it was.
+fn stateless_command(node: Node<'_>, bytes: &[u8]) -> bool {
+    let Some(name) = node.child_by_field_name("name") else {
+        return false;
+    };
+    if !literal_value(name, bytes) {
+        return false;
+    }
+    let mut cursor = node.walk();
+    let args: Vec<Node<'_>> = node
+        .children_by_field_name("argument", &mut cursor)
+        .collect();
+    let arg = |index: usize| {
+        args.get(index)
+            .filter(|arg| literal_value(**arg, bytes))
+            .and_then(|arg| arg.utf8_text(bytes).ok())
+    };
+    let program = decode_token(name.utf8_text(bytes).unwrap_or(""));
+    match program.as_str() {
+        // `printf FORMAT` prints; `printf -v NAME` assigns.
+        "printf" => args.first().is_some_and(|first| {
+            decoded_literal(*first, bytes) && {
+                literal_word(*first, bytes).is_some_and(|format| !format.starts_with('-'))
+            }
+        }),
+        "command" => arg(0) == Some("-v"),
+        // `read` takes its names here, so a later `$NAME` is unknown.
+        "read" => {
+            let names = usize::from(arg(0) == Some("-r"));
+            args.len() > names
+                && (names..args.len()).all(|index| arg(index).is_some_and(ordinary_variable))
+        }
+        program => !STATE_CHANGING.contains(&basename(program)),
+    }
 }
 
 /// Stands in for a `cd` that failed: a word no program is named, which the
@@ -911,6 +1340,10 @@ struct Walker<'a> {
     /// replaced by [`CD_FAILED`], which runs nothing, and `&&` after one
     /// skips its right side (see [`other_readings`]).
     cd_fails: bool,
+    /// [`source_keeps_meaning`] for this source, once a block asked.
+    keeps_meaning: Option<bool>,
+    /// The walk is inside a block [`stateless_block`] accepted whole.
+    in_stateless: bool,
 }
 
 /// Names we trust to resolve from process env at parse time.
@@ -935,6 +1368,8 @@ impl<'a> Walker<'a> {
             bindings: HashMap::new(),
             extra_readings: 0,
             cd_fails: false,
+            keeps_meaning: None,
+            in_stateless: false,
         }
     }
 
@@ -1053,6 +1488,29 @@ impl<'a> Walker<'a> {
         self.commands.push(cmd);
     }
 
+    /// `for NAME in ...` rebinds NAME: `x=ls; for x in rm; do $x f; done`
+    /// must not resolve to the old value, in the body or after it.
+    fn taint_loop_variable(&mut self, node: Node<'_>) {
+        if let Some(name) = node
+            .child_by_field_name("variable")
+            .filter(|_| node.kind() == "for_statement")
+        {
+            let name = self.text(name).to_string();
+            self.bindings.insert(name, "__TAINTED_OPAQUE__".to_string());
+        }
+    }
+
+    fn source_keeps_meaning(&mut self, node: Node<'_>) -> bool {
+        let bytes = self.src;
+        *self.keeps_meaning.get_or_insert_with(|| {
+            let mut root = node;
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            source_keeps_meaning(root, bytes)
+        })
+    }
+
     /// `left && right` whose left side cannot succeed in this reading.
     fn left_of_and_fails(&self, list: Node<'_>) -> bool {
         let mut cursor = list.walk();
@@ -1098,6 +1556,17 @@ impl<'a> Walker<'a> {
             "file_redirect" => {
                 self.handle_file_redirect(node, wrappers, remote, chrooted);
             }
+            "for_statement" | "while_statement" | "if_statement"
+                if self.in_stateless
+                    || relaxing()
+                        && stateless_block(node, self.src)
+                        && self.source_keeps_meaning(node) =>
+            {
+                self.taint_loop_variable(node);
+                let enclosing = std::mem::replace(&mut self.in_stateless, true);
+                self.walk_named_children(node, wrappers, remote, chrooted);
+                self.in_stateless = enclosing;
+            }
             "for_statement"
             | "c_style_for_statement"
             | "while_statement"
@@ -1107,6 +1576,7 @@ impl<'a> Walker<'a> {
             | "declaration_command"
             | "unset_command" => {
                 self.push_shell_effect("__shell_unmodeled__", None, wrappers, remote, chrooted);
+                self.taint_loop_variable(node);
                 self.walk_named_children(node, wrappers, remote, chrooted);
             }
             "pipeline" => {
@@ -1807,14 +2277,59 @@ impl<'a> Walker<'a> {
                 previous_in_reading = reading.len() > reading_before;
             }
         }
-        opaque |= self.push_reading(
-            &argv,
-            &reading,
-            &reading_literal,
-            wrappers,
-            remote,
-            chrooted,
-        );
+        // tree-sitter keeps `==` and `=~` at the start of a word as bare
+        // tokens that reach no argv, so `git -C == x log` would read as
+        // `git -C x log`. No word of such a command is known.
+        let mut cursor = node.walk();
+        if node.children(&mut cursor).any(|child| !child.is_named()) {
+            literal.fill(false);
+            reading_literal.fill(false);
+            equals_literal.fill(false);
+        }
+        // `GIT_EXTERNAL_DIFF=x git diff` and `BASH_ENV=x bash -n f` run x, so
+        // with any other prefix no form of git or a shell is known.
+        let harmless_prefix = |name: &str| name.starts_with("LC_") || matches!(name, "LANG" | "TZ");
+        let prefixed = children.iter().any(|child| {
+            child.kind() == "variable_assignment"
+                && !harmless_prefix(self.text(*child).split('=').next().unwrap_or(""))
+        });
+        if prefixed
+            && argv.first().is_some_and(|head| {
+                matches!(
+                    basename(head),
+                    "git" | "bash" | "sh" | "zsh" | "ksh" | "dash"
+                )
+            })
+        {
+            literal.fill(false);
+            reading_literal.fill(false);
+            equals_literal.fill(false);
+        }
+        // `cd '/x/dir'/sub`: a decoded target that is literal is the
+        // directory the shell enters, so it is tracked, not left opaque.
+        let decoded_cd = (relaxing()
+            && argv.len() == 2
+            && operands == 1
+            && !dropped_part
+            && argv[0] == "cd"
+            && literal.first() == Some(&true)
+            && reading.len() == 2
+            && reading[0] == "cd"
+            && reading[1] != argv[1]
+            && reading_literal.get(1) == Some(&true)
+            && reading[1].starts_with('/')
+            && !reading[1].contains(".."))
+        .then(|| reading[1].clone());
+        if decoded_cd.is_none() {
+            opaque |= self.push_reading(
+                &argv,
+                &reading,
+                &reading_literal,
+                wrappers,
+                remote,
+                chrooted,
+            );
+        }
         // A separate reading, so that `=echo 'policy dir'/x` keeps what the
         // decoded reading alone gives it (an unknown program writing there).
         if equals != reading {
@@ -2012,6 +2527,10 @@ impl<'a> Walker<'a> {
         // safe verdicts (verified bypass: `cd /tmp; cd ..; rm -rf var`
         // checks against /tmp/var rather than /var).
         if argv[0] == "cd" {
+            if let Some(target) = decoded_cd {
+                self.cwd = Some(target);
+                return;
+            }
             match argv.get(1).map(String::as_str) {
                 // A target that expands (`/tmp/$X`, `/tmp/"$~X"`) is not the
                 // text argv holds.
@@ -2077,7 +2596,12 @@ impl<'a> Walker<'a> {
                         return;
                     }
                 };
+                // An eval body runs in this shell and leaves its loop
+                // variables to the commands after it.
+                let gate = (current_argv.first().map(String::as_str) == Some("eval"))
+                    .then(PlainGate::close);
                 let parsed = parse_with_cwd(&body_to_parse, self.cwd.as_deref());
+                drop(gate);
                 if parsed.had_error {
                     self.push_shell_effect(
                         "__shell_unmodeled__",
@@ -2118,12 +2642,20 @@ impl<'a> Walker<'a> {
             current_argv = inner;
         }
 
-        if current_argv.first().is_some_and(|head| {
-            matches!(
-                head.rsplit('/').next().unwrap_or(head),
-                "bash" | "sh" | "zsh" | "ksh" | "dash"
-            )
-        }) {
+        // `bash -n FILE` reads the script and runs none of it.
+        let syntax_check = relaxing()
+            && current_argv.len() == 3
+            && current_argv[1] == "-n"
+            && !current_argv[2].starts_with(['-', '+'])
+            && current_literal == [true; 3];
+        if !syntax_check
+            && current_argv.first().is_some_and(|head| {
+                matches!(
+                    head.rsplit('/').next().unwrap_or(head),
+                    "bash" | "sh" | "zsh" | "ksh" | "dash"
+                )
+            })
+        {
             self.push_shell_effect(
                 "__shell_unmodeled__",
                 None,
@@ -2831,10 +3363,10 @@ mod tests {
             flags("cp a =x ~/y b\\*").1,
             vec![true, true, false, false, true]
         );
-        // A backslash inside double quotes is not decoded by argv; zsh
-        // expands `$~X` inside double quotes.
-        assert_eq!(flags("cp a \"b\\\"c\"").1, vec![true, true, false]);
-        assert_eq!(flags("touch \"$~X\"").1, vec![true, false]);
+        // Outside a plain source no word is reported literal.
+        assert!(flags("cp a \"b\\\"c\"").1.is_empty());
+        assert!(flags("cp a $'b'").1.is_empty());
+        assert!(flags("touch \"$~X\"").1.is_empty());
         // argv keeps the glued quote marks; the decoded reading holds the word.
         let glued = cmds("cp a 'policy dir'/x");
         let literal_of = |word: &str| {
